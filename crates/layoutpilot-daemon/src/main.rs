@@ -14,7 +14,7 @@ mod selection;
 mod tail;
 mod tray;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::error::Error;
 use std::io::Write;
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use layoutpilot_capture::{DeviceChange, EvdevCapture, EvdevKeyEvent};
 use layoutpilot_compositor::{HyprlandLayouts, KdeLayouts, SwayLayouts};
 use layoutpilot_config::{
-    CaptureBackend, Config, DeleteMode, Hotkey, InjectBackend, LayoutBackend, ShiftKeys, Trigger,
+    CaptureBackend, Config, DeleteMode, GeneralConfig, Hotkey, InjectBackend, LayoutBackend,
+    ShiftKeys, Trigger,
 };
 use layoutpilot_core::{
     CorrectionManager, CorrectionPlan, InputContext, LayoutId, LayoutTable, PlanKind, Profile,
@@ -68,6 +69,8 @@ const MAX_REPAIRS: usize = 3;
 /// A layout change this soon after a window activation comes from per-window
 /// layouts, not from the user: no sound.
 const FOCUS_LAYOUT_WINDOW: Duration = Duration::from_millis(700);
+/// A layout change this soon after a key press is attributed to the user.
+const LAYOUT_KEY_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum HotkeyAction {
@@ -291,35 +294,72 @@ const EVDEV_LEFTMETA: u16 = 125;
 const EVDEV_RIGHTMETA: u16 = 126;
 const EVDEV_CAPSLOCK: u16 = 58;
 
+/// What to play for one layout.
+#[derive(Debug, Clone)]
+enum SoundChoice {
+    /// Use the common `sound_file`.
+    Fallback,
+    /// The layout is silent.
+    Silent,
+    /// A per-layout file.
+    File(PathBuf),
+}
+
+fn sound_choice(value: Option<&str>) -> SoundChoice {
+    match value.map(str::trim) {
+        None => SoundChoice::Fallback,
+        Some("") => SoundChoice::Silent,
+        Some(path) => SoundChoice::File(PathBuf::from(path)),
+    }
+}
+
 #[derive(Debug)]
 struct SoundPlayer {
     enabled: bool,
     failed: bool,
     file: PathBuf,
+    choices: HashMap<LayoutId, SoundChoice>,
 }
 
 impl SoundPlayer {
-    fn new(enabled: bool, file: PathBuf) -> Self {
+    fn new(enabled: bool, config: &GeneralConfig) -> Self {
+        let mut choices = HashMap::new();
+        choices.insert(
+            LayoutId::Us,
+            sound_choice(config.sound_file_us.as_deref()),
+        );
+        choices.insert(
+            LayoutId::Ru,
+            sound_choice(config.sound_file_ru.as_deref()),
+        );
         Self {
             enabled,
             failed: false,
-            file,
+            file: PathBuf::from(&config.sound_file),
+            choices,
         }
     }
 
-    fn play(&mut self) {
+    /// Plays the sound for `layout`; `None` means the layout is unknown and
+    /// the common file is used.
+    fn play(&mut self, layout: Option<LayoutId>) {
         if !self.enabled || self.failed {
             return;
         }
-        let Some(sound) = self.file.to_str() else {
+        let file = match layout.and_then(|layout| self.choices.get(&layout)) {
+            Some(SoundChoice::Silent) => return,
+            Some(SoundChoice::File(path)) if path.is_file() => path.clone(),
+            _ => self.file.clone(),
+        };
+        let Some(sound) = file.to_str() else {
             self.failed = true;
             eprintln!("layoutpilot: sound file path is not UTF-8; disabling layout sound");
             return;
         };
-        if self.file.is_file() && self.spawn("paplay", &[sound]) {
+        if file.is_file() && self.spawn("paplay", &[sound]) {
             return;
         }
-        if self.file.is_file() && self.spawn("pw-play", &[sound]) {
+        if file.is_file() && self.spawn("pw-play", &[sound]) {
             return;
         }
         if self.spawn("canberra-gtk-play", &["--id=bell"]) {
@@ -670,6 +710,10 @@ struct Daemon {
     /// Runtime override from the tray: `manual` apps (terminals) become `auto`.
     terminals_auto: bool,
     focus_changed_at: Option<Instant>,
+    /// Layout the user last chose in each app with `remember_layout`.
+    layout_memory: HashMap<String, LayoutId>,
+    /// Last physical key event, modifiers included (unlike `last_input`).
+    last_key_at: Option<Instant>,
     /// Learning journal, when `privacy.learning` is on.
     learned_path: Option<PathBuf>,
     screen_lock: Option<ScreenLock>,
@@ -692,10 +736,7 @@ impl Daemon {
         let layouts = open_layouts(&config)?;
         let focus = X11Focus::new()?;
         let active_layout = layouts.active_layout().ok().flatten();
-        let sound = SoundPlayer::new(
-            config.general.sound_on_layout_change,
-            PathBuf::from(&config.general.sound_file),
-        );
+        let sound = SoundPlayer::new(config.general.sound_on_layout_change, &config.general);
         let hotkeys = Hotkeys::from_config(&config)?;
         let (hotkey_grabber, grabbed_hotkeys) = setup_hotkey_grabber(&hotkeys);
         let resolver = config.to_profile_resolver();
@@ -736,6 +777,8 @@ impl Daemon {
             profile,
             app_id: None,
             window: None,
+            layout_memory: HashMap::new(),
+            last_key_at: None,
             last_focus_poll: Instant::now() - Duration::from_secs(2),
             last_input: Instant::now(),
             idle_timeout,
@@ -953,6 +996,7 @@ impl Daemon {
     }
 
     fn dispatch(&mut self, key: PendingKey) -> Result<(), Box<dyn Error>> {
+        self.last_key_at = Some(Instant::now());
         if !key.evdev_modifier {
             return self.handle_key(key.event);
         }
@@ -1289,7 +1333,7 @@ impl Daemon {
         self.layouts.switch_to(layout)?;
         self.active_layout = Some(layout);
         if previous_layout != Some(layout) {
-            self.sound.play();
+            self.sound.play(Some(layout));
         }
         // The application reads the clipboard asynchronously after Ctrl+V;
         // selecting before the text arrives would select the wrong range.
@@ -1605,7 +1649,7 @@ impl Daemon {
         }
         self.active_layout = Some(plan.layout);
         if previous_layout != Some(plan.layout) {
-            self.sound.play();
+            self.sound.play(Some(plan.layout));
         }
         self.remember_own_events();
         if plan.separator == Some('\n') {
@@ -1745,8 +1789,11 @@ impl Daemon {
     fn refresh_layout(&mut self) {
         let active = self.layouts.active_layout().ok().flatten();
         if active != self.active_layout {
-            if self.active_layout.is_some() && active.is_some() && !self.layout_follows_focus() {
-                self.sound.play();
+            let focus_driven =
+                self.active_layout.is_some() && active.is_some() && self.layout_follows_focus();
+            let audible = !focus_driven || self.config.general.sound_on_focus_layout_change;
+            if self.active_layout.is_some() && active.is_some() && audible {
+                self.sound.play(active);
             }
             self.active_layout = active;
             if let Some(active) = active {
@@ -1754,6 +1801,61 @@ impl Daemon {
             }
             println!("layoutpilot: active layout → {active:?}");
             self.manager.reset(ResetReason::LayoutChange);
+            if let Some(active) = active {
+                self.remember_or_restore_layout(active, focus_driven);
+            }
+        }
+    }
+
+    /// Per-app layout memory (`remember_layout`). A change the user made in
+    /// the focused app is remembered; a change caused by a window switch is
+    /// undone by restoring the remembered layout. The desktop's own per-window
+    /// memory loses the layout of drop-down terminals such as Yakuake.
+    fn remember_or_restore_layout(&mut self, active: LayoutId, focus_driven: bool) {
+        let Some(app) = self.app_id.clone() else {
+            return;
+        };
+        if !self.config.remembers_layout(&app) {
+            return;
+        }
+        if focus_driven {
+            match self.layout_memory.get(&app).copied() {
+                Some(saved) if saved != active => {
+                    println!("layoutpilot: restoring layout {saved:?} for {app}");
+                    if let Err(error) = self.layouts.switch_to(saved) {
+                        eprintln!("layoutpilot: cannot restore layout: {error}");
+                    }
+                }
+                _ => {}
+            }
+        } else if self
+            .last_key_at
+            .is_some_and(|at| at.elapsed() < LAYOUT_KEY_WINDOW)
+        {
+            // Only a layout change right after a key press is the user's: a
+            // late window-switch change must not overwrite the memory.
+            self.layout_memory.insert(app, active);
+        }
+    }
+
+    /// The window got focus: put the remembered layout back right away, since
+    /// KWin often leaves the previous window's layout without any change event.
+    fn restore_layout_on_focus(&mut self) {
+        let Some(app) = self.app_id.clone() else {
+            return;
+        };
+        if !self.config.remembers_layout(&app) {
+            return;
+        }
+        let Some(saved) = self.layout_memory.get(&app).copied() else {
+            return;
+        };
+        if self.layouts.active_layout().ok().flatten() == Some(saved) {
+            return;
+        }
+        println!("layoutpilot: restoring layout {saved:?} for {app} on focus");
+        if let Err(error) = self.layouts.switch_to(saved) {
+            eprintln!("layoutpilot: cannot restore layout: {error}");
         }
     }
 
@@ -1809,6 +1911,7 @@ impl Daemon {
                 self.window, self.app_id, self.profile
             );
             self.selection_fix = None;
+            self.restore_layout_on_focus();
             if self.clear_on_focus_change {
                 self.manager.reset(ResetReason::FocusChange);
             }
@@ -2036,13 +2139,26 @@ fn doctor(config: &Config, path: Option<&PathBuf>) -> Result<(), Box<dyn Error>>
         "hotkeys: undo={:?}, fix={:?}, pause={:?}",
         config.general.undo_hotkey, config.general.fix_hotkey, config.general.pause_hotkey
     );
+    let sound_files = [("us", &config.general.sound_file_us), ("ru", &config.general.sound_file_ru)]
+        .into_iter()
+        .filter_map(|(code, path)| path.as_deref().map(|path| format!("{code}={path:?}")))
+        .collect::<Vec<_>>();
     println!(
         "triggers: {:?}, backspace_undo={}, sound={}{}",
         config.general.triggers,
         config.general.backspace_undo,
         config.general.sound_on_layout_change,
         if config.general.sound_on_layout_change {
-            format!(" ({})", config.general.sound_file)
+            format!(
+                " ({}, focus={}, {})",
+                config.general.sound_file,
+                config.general.sound_on_focus_layout_change,
+                if sound_files.is_empty() {
+                    "per-layout: default".to_owned()
+                } else {
+                    format!("per-layout: {}", sound_files.join(", "))
+                }
+            )
         } else {
             String::new()
         }

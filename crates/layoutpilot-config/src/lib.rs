@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use layoutpilot_core::{AppRule, EngineConfig, LayoutId, Profile, ProfileResolver};
+use layoutpilot_core::{glob_match, AppRule, EngineConfig, LayoutId, Profile, ProfileResolver};
 
 pub mod hotkey;
 
@@ -236,8 +236,17 @@ pub struct GeneralConfig {
     pub pause_hotkey: String,
     /// Play a short sound when the active layout changes.
     pub sound_on_layout_change: bool,
-    /// Sound file played on layout change.
+    /// Also play the sound when the layout changes because the window was
+    /// switched (per-window layout memory of the desktop).
+    pub sound_on_focus_layout_change: bool,
+    /// Sound file played on layout change when no per-layout file is set.
     pub sound_file: String,
+    /// Sound file for the US layout. `None` falls back to `sound_file`,
+    /// an empty string silences this layout.
+    pub sound_file_us: Option<String>,
+    /// Sound file for the RU layout. `None` falls back to `sound_file`,
+    /// an empty string silences this layout.
+    pub sound_file_ru: Option<String>,
     /// Treat Backspace after a correction as undo.
     pub backspace_undo: bool,
     /// Double Shift fixes the last word.
@@ -269,7 +278,10 @@ impl Default for GeneralConfig {
             fix_hotkey: "Ctrl+F8".to_owned(),
             pause_hotkey: "Ctrl+F9".to_owned(),
             sound_on_layout_change: true,
+            sound_on_focus_layout_change: true,
             sound_file: "/usr/share/sounds/freedesktop/stereo/camera-shutter.oga".to_owned(),
+            sound_file_us: None,
+            sound_file_ru: None,
             backspace_undo: false,
             double_shift_fix: true,
             triple_shift_phrase: true,
@@ -418,12 +430,18 @@ impl Default for ImeConfig {
 pub struct AppConfig {
     /// Profile mode.
     pub mode: AppMode,
+    /// Keep the keyboard layout of this app across focus changes: the layout
+    /// the user last chose in it is restored when the window gets focus back.
+    /// Helps windows that the desktop's per-window layout memory loses, such
+    /// as drop-down terminals (Yakuake).
+    pub remember_layout: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             mode: AppMode::Auto,
+            remember_layout: false,
         }
     }
 }
@@ -479,16 +497,18 @@ fn default_apps() -> BTreeMap<String, AppConfig> {
             pattern.to_owned(),
             AppConfig {
                 mode: AppMode::Manual,
+                remember_layout: pattern == "*yakuake*",
             },
         );
     }
-    apps.insert("*keepass*".to_owned(), AppConfig { mode: AppMode::Off });
     apps.insert(
-        "*".to_owned(),
+        "*keepass*".to_owned(),
         AppConfig {
-            mode: AppMode::Auto,
+            mode: AppMode::Off,
+            ..AppConfig::default()
         },
     );
+    apps.insert("*".to_owned(), AppConfig::default());
     apps
 }
 
@@ -641,6 +661,29 @@ impl Config {
         resolver
     }
 
+    /// Whether the layout of `app_id` is remembered across focus changes.
+    ///
+    /// The most specific matching `[apps]` pattern decides (exact name, then
+    /// the glob with the most literal characters), like the profile lookup.
+    #[must_use]
+    pub fn remembers_layout(&self, app_id: &str) -> bool {
+        let app_id = app_id.to_ascii_lowercase();
+        self.apps
+            .iter()
+            .filter(|(pattern, _)| {
+                let pattern = pattern.to_ascii_lowercase();
+                pattern == app_id || glob_match(&pattern, &app_id)
+            })
+            .max_by_key(|(pattern, _)| {
+                let literal = pattern
+                    .chars()
+                    .filter(|ch| !matches!(ch, '*' | '?'))
+                    .count();
+                (!pattern.contains(['*', '?']), literal)
+            })
+            .is_some_and(|(_, app)| app.remember_layout)
+    }
+
     /// Serialize to TOML, useful for generating a default file.
     pub fn to_toml(&self) -> ConfigResult<String> {
         toml::to_string_pretty(self).map_err(|error| ConfigError::Validation(error.to_string()))
@@ -665,7 +708,10 @@ mod tests {
         assert_eq!(config.inject.delete_mode, DeleteMode::Backspace);
         assert!(config.inject.request_permission_on_start);
         assert!(config.general.sound_on_layout_change);
+        assert!(config.general.sound_on_focus_layout_change);
         assert!(config.general.sound_file.contains("camera-shutter"));
+        assert_eq!(config.general.sound_file_us, None);
+        assert_eq!(config.general.sound_file_ru, None);
         assert!(!config.general.backspace_undo);
         assert!(config.general.double_shift_fix);
         assert!(config.general.triple_shift_phrase);
@@ -675,6 +721,23 @@ mod tests {
         assert_eq!(config.layout.order, vec![LayoutCode::Us, LayoutCode::Ru]);
         assert!(!config.privacy.store_keystrokes);
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_per_layout_sounds() {
+        let config = Config::from_toml_str(
+            r#"
+[general]
+sound_on_focus_layout_change = false
+sound_file_us = "/tmp/us.wav"
+sound_file_ru = ""
+"#,
+        )
+        .unwrap();
+        assert!(!config.general.sound_on_focus_layout_change);
+        assert_eq!(config.general.sound_file_us.as_deref(), Some("/tmp/us.wav"));
+        assert_eq!(config.general.sound_file_ru.as_deref(), Some(""));
+        assert!(config.general.sound_on_layout_change);
     }
 
     #[test]
@@ -801,5 +864,29 @@ future_option = true
         let text = config.to_toml().unwrap();
         let parsed = Config::from_toml_str(&text).unwrap();
         assert_eq!(config, parsed);
+    }
+
+    #[test]
+    fn layout_memory_defaults_to_yakuake_only() {
+        let config = Config::default();
+        assert!(config.remembers_layout("org.kde.yakuake"));
+        assert!(!config.remembers_layout("org.kde.konsole"));
+        assert!(!config.remembers_layout("firefox"));
+    }
+
+    #[test]
+    fn layout_memory_follows_the_most_specific_rule() {
+        let config = Config::from_toml_str(
+            r#"
+[apps."*"]
+remember_layout = true
+
+[apps."firefox"]
+remember_layout = false
+"#,
+        )
+        .expect("config");
+        assert!(config.remembers_layout("kate"));
+        assert!(!config.remembers_layout("firefox"));
     }
 }
